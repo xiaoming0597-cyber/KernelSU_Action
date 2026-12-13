@@ -336,7 +336,7 @@ int path_umount(struct path *path, int flags)
 
 	/* we mustn't call path_put() as that would clear mnt_expiry_mark */
 	dput(path->dentry);
-	mntput_noexpire(mnt);
+	mntput_no_expire(mnt);
 	return ret;
 }
 
@@ -359,6 +359,18 @@ EOF
 		rm -f "$snippet"
 
 		grep -q '^int path_umount' "$ns" || die "path_umount() insertion failed"
+
+		# The snippet ends with mntput_no_expire(), which is a static helper in
+		# 4.19's fs/namespace.c. If a tree names it differently the backport
+		# turns into an implicit declaration and clang fails the whole file:
+		#   fs/namespace.c: error: implicit declaration of function
+		#       'mntput_noexpire' [-Werror,-Wimplicit-function-declaration]
+		if grep -q 'mntput_no_expire' "$ns" "$internal_h" 2>/dev/null; then
+			debug "mntput_no_expire() is available to the backport"
+		else
+			warn "no declaration of mntput_no_expire() in this tree; the path_umount snippet may not compile"
+		fi
+
 		ok "path_umount() backported into fs/namespace.c (kernel ${kver})"
 	fi
 
@@ -484,6 +496,105 @@ arm64_insn_include_fix() {
 	fi
 
 	ok "patched ${fixed} file(s) missing <asm/insn.h>"
+	endgroup
+}
+
+# Some vendor 4.19 trees are hybrids: drivers/cpuidle/governors/menu.c carries
+# Android's three-argument select() callback (drv, dev, bool *stop_tick) while
+# include/linux/cpuidle.h and drivers/cpuidle/cpuidle.c still use the upstream
+# two-argument ABI. Nothing catches it until CONFIG_CPU_IDLE_GOV_MENU is
+# actually built, and then clang stops on
+#
+#   drivers/cpuidle/governors/menu.c:598:12: error: incompatible function
+#     pointer types initializing 'int (*)(struct cpuidle_driver *,
+#     struct cpuidle_device *)' with an expression of type
+#     'int (struct cpuidle_driver *, struct cpuidle_device *, bool *)'
+#
+# The third parameter is vestigial here: every use in this tree is a write of
+# `*stop_tick = false;` that no caller ever reads, so dropping the parameter and
+# those stores is behaviour-preserving and makes the file buildable again. The
+# fix is skipped when the tree really does use the three-argument ABI, so a
+# correct tree is never rewritten.
+cpuidle_menu_signature_fix() {
+	local govdir="${KERNEL_DIR}/drivers/cpuidle/governors"
+	local hdr="${KERNEL_DIR}/include/linux/cpuidle.h"
+	group "Aligning cpuidle governors with the tree's governor ABI"
+
+	if [ ! -d "$govdir" ]; then
+		info "no drivers/cpuidle/governors directory; nothing to do"
+		endgroup; return 0
+	fi
+	[ -f "$hdr" ] || die "include/linux/cpuidle.h not found"
+
+	local rc=0
+	python3 - "$govdir" "$hdr" <<'PY' || rc=$?
+import glob
+import re
+import sys
+
+govdir, hdr = sys.argv[1], sys.argv[2]
+
+with open(hdr, encoding='utf-8', errors='replace') as fh:
+    header = fh.read()
+
+m = re.search(r'\(\*select\)\s*\(([^)]*)\)', header)
+if m is None:
+    print('  warn: could not locate the select() field in cpuidle.h; '
+          'assuming the upstream two-argument ABI')
+    abi_args = 2
+else:
+    abi_args = m.group(1).count(',') + 1
+
+if abi_args >= 3:
+    print('  info: this tree uses the three-argument governor ABI; leaving menu.c alone')
+    sys.exit(0)
+
+fixed = 0
+for path in sorted(glob.glob(govdir + '/*.c')):
+    with open(path, encoding='utf-8', errors='replace') as fh:
+        text = fh.read()
+    if 'stop_tick' not in text:
+        continue
+
+    before = text
+    # Drop the parameter from the definition, including a line-broken form.
+    text = re.sub(
+        r'(\b[a-z_]+_select\s*\(\s*struct cpuidle_driver \*drv,\s*'
+        r'struct cpuidle_device \*dev)\s*,\s*bool\s*\*\s*stop_tick\s*\)',
+        r'\1)', text)
+
+    # Drop the doc-comment line, if there is one.
+    text = re.sub(r'[ \t]*\*[ \t]*@stop_tick:.*\n', '', text)
+
+    # Drop the writes; nothing reads the pointer on this ABI.
+    text = re.sub(r'[ \t]*\*[ \t]*stop_tick[ \t]*=[^;\n]*;\n', '', text)
+
+    if text != before:
+        with open(path, 'w', encoding='utf-8') as fh:
+            fh.write(text)
+        fixed += 1
+        print(f'  fixed {path}')
+
+    left = re.findall(r'\bstop_tick\b', text)
+    if left:
+        print(f'  error: {path} still mentions stop_tick after the rewrite')
+        sys.exit(3)
+
+print(f'  {fixed} governor file(s) rewritten for the two-argument ABI')
+PY
+
+	if [ "$rc" -ne 0 ]; then
+		die "cpuidle governor signature fix failed (exit ${rc})"
+	fi
+
+	# The governor pointer initialiser is the thing that broke; make sure the
+	# file we know about no longer carries a mismatched signature.
+	local menu="${govdir}/menu.c"
+	if [ -f "$menu" ] && grep -q 'bool \*stop_tick' "$menu"; then
+		die "drivers/cpuidle/governors/menu.c still declares a three-argument select()"
+	fi
+
+	summary "| cpuidle governor ABI | aligned |"
 	endgroup
 }
 
@@ -967,6 +1078,7 @@ if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
 		hide_stuff)   hide_stuff_apply ;;
 		hooks)        hooks_patch_apply ;;
 		insn_include) arm64_insn_include_fix ;;
+		cpuidle)      cpuidle_menu_signature_fix ;;
 		bbg)              bbg_apply ;;
 		container_cgroup) container_cgroup_patch_apply ;;
 		custom_pre)       custom_patches_apply pre ;;
@@ -976,6 +1088,7 @@ if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
 			# Pure source-compatibility fix with no KSU/SUSFS dependency, so it
 			# runs before anything that rewrites fs/ or arch/arm64.
 			arm64_insn_include_fix
+			cpuidle_menu_signature_fix
 
 			custom_patches_apply pre
 
