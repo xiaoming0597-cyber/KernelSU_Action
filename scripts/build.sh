@@ -25,6 +25,22 @@ prepare_defconfig() {
 		|| die "defconfig not found: arch/${ARCH}/configs/${KERNEL_CONFIG}
        Available: $(find "${KERNEL_DIR}/arch/${ARCH}/configs/" -maxdepth 2 -type f -exec basename {} \; 2>/dev/null | head -20 | tr '\n' ' ')"
 
+	# A vendor tree's own .config, lifted from its shipped boot.img via the
+	# embedded IKCONFIG blob, is the only base that is guaranteed to match the
+	# module ABI of the stock vendor partition. Ported defconfigs silently drop
+	# vendor-only switches, and on this device that means no display, no touch
+	# and a kernel that dies before USB ever enumerates.
+	if [ -n "${FULL_CONFIG:-}" ]; then
+		local full="${FULL_CONFIG}"
+		case "$full" in
+			/*|?:/*) ;;
+			*) full="${REPO_ROOT}/${full}" ;;
+		esac
+		[ -f "$full" ] || die "FULL_CONFIG not found: ${FULL_CONFIG}"
+		cp "$full" "$DEFCONFIG_PATH" || die "cannot install FULL_CONFIG into ${DEFCONFIG_PATH}"
+		info "base config taken from ${FULL_CONFIG} ($(grep -cE '^CONFIG_' "$full") enabled symbols)"
+	fi
+
 	cp "$DEFCONFIG_PATH" "${WORKSPACE}/defconfig.orig"
 
 	local kver
@@ -118,8 +134,19 @@ prepare_defconfig() {
 
 	# A stable LOCALVERSION keeps artifact names predictable. Without this the
 	# tree appends "-dirty" or "-g<sha>" as soon as any patch touches a file.
+	#
+	# STOCK_LOCALVERSION overrides the label with the stock kernel's own
+	# "-perf-g<hash>" suffix. That string is part of the module vermagic, and
+	# while 4.19's same_magic() skips the version segment for modules that carry
+	# CRCs, a module built with CONFIG_MODVERSIONS=n has no CRCs and then the
+	# whole vermagic must match byte for byte. Impersonating the stock release
+	# removes that failure mode entirely.
 	if [ -n "${KERNEL_NAME:-}" ]; then
-		kconf_set "$DEFCONFIG_PATH" CONFIG_LOCALVERSION "\"-${KERNEL_NAME}\""
+		local localversion="${KERNEL_NAME}"
+		if [ -n "${STOCK_LOCALVERSION:-}" ]; then
+			localversion="${STOCK_LOCALVERSION}"
+		fi
+		kconf_set "$DEFCONFIG_PATH" CONFIG_LOCALVERSION "\"-${localversion}\""
 		kconf_disable "$DEFCONFIG_PATH" CONFIG_LOCALVERSION_AUTO
 		if [ -f "${KERNEL_DIR}/scripts/setlocalversion" ]; then
 			sed_i 's/-dirty//g' "${KERNEL_DIR}/scripts/setlocalversion"
