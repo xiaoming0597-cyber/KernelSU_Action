@@ -113,6 +113,13 @@ declare -A DEFAULTS=(
 	# Fail the build when techpack/display ships no msm/built-in.a (a tree can
 	# carry the directory and still compile none of it). See check_output().
 	[REQUIRE_DISPLAY_TECHPACK]="false"
+
+	# Graft a vendor techpack subtree into a tree that lost it. See techpack.sh:
+	# munch-s-oss is the exact stock 4.19.157 ABI but ships techpack/stub only,
+	# while its sibling alioth-r-oss keeps techpack/{display,video,camera}.
+	[TECHPACK_FROM]=""
+	[TECHPACK_REF]=""
+	[TECH_PACK_DIRS]="display"
 )
 
 # Legacy spellings that must keep working for existing forks' config.env files.

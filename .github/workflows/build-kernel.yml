@@ -204,6 +204,14 @@ jobs:
       - name: Fetch kernel source
         run: bash scripts/source.sh
 
+      # A stripped OSS drop (munch-s-oss keeps techpack/stub only) needs the
+      # vendor display stack from a sibling drop of the same generation; without
+      # it vmlinux cannot link dsi_display_*. No-op when TECHPACK_FROM is empty
+      # or the tree still ships its own techpack.
+      - name: Graft vendor techpack
+        if: env.TECHPACK_FROM != ''
+        run: bash scripts/techpack.sh
+
       - name: Install KernelSU
         if: env.KSU_VARIANT != 'none'
         run: bash scripts/kernelsu.sh
