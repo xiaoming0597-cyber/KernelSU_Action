@@ -600,6 +600,28 @@ check_output() {
 	ok "kernel image: ${KERNEL_IMAGE_NAME} ($(du -h "$image" | cut -f1))"
 	export_env CHECK_FILE_IS_OK true
 
+	# A tree can carry techpack/display and still build none of it. The display
+	# stack is pulled in by techpack/display/config/konadisp.conf, which
+	# *exports* CONFIG_DRM_MSM=y into make instead of declaring a Kconfig
+	# symbol, and that include is gated on the CONFIG_ARCH_KONA make variable.
+	# When the gate misses, vmlinux still links -- nothing else in the tree
+	# references dsi_display_*, only Xiaomi's own drm_sysfs.c does -- and the
+	# result is a kernel with no display driver: the phone boots to a black
+	# screen and never enumerates USB, which on the bench is indistinguishable
+	# from a bootloader failure. Fail here, where the cause is visible.
+	if is_true "${REQUIRE_DISPLAY_TECHPACK:-false}" &&
+	   [ -d "${KERNEL_DIR}/techpack/display" ]; then
+		local disp="${OUT}/techpack/display/msm/built-in.a"
+		if [ ! -f "$disp" ]; then
+			die "techpack/display is present in the tree but built nothing:
+       ${disp} is missing. techpack/display/config/konadisp.conf exports
+       CONFIG_DRM_MSM=y and is only included when the CONFIG_ARCH_KONA make
+       variable is y, so check that the effective .config kept
+       CONFIG_ARCH_KONA=y (see diagnostics/config-drift.txt)."
+		fi
+		ok "techpack display builtin: $(du -h "$disp" | cut -f1)"
+	fi
+
 	if is_true "${NEED_DTBO:-false}"; then
 		[ -f "${boot}/dtbo.img" ] || die "NEED_DTBO=true but ${boot}/dtbo.img was not produced"
 		export_env CHECK_DTBO_IS_OK true

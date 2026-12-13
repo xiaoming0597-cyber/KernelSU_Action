@@ -109,6 +109,10 @@ declare -A DEFAULTS=(
 	[ENABLE_TOOLCHAIN_CACHE]="true"
 	[REMOVE_UNUSED_PACKAGES]="true"
 	[ENABLE_NOTIFICATIONS]="auto"
+
+	# Fail the build when techpack/display ships no msm/built-in.a (a tree can
+	# carry the directory and still compile none of it). See check_output().
+	[REQUIRE_DISPLAY_TECHPACK]="false"
 )
 
 # Legacy spellings that must keep working for existing forks' config.env files.
