@@ -79,7 +79,43 @@ susfs_apply() {
 	[ -n "$kernel_patch" ] && [ -f "$kernel_patch" ] \
 		|| die "no 50_add_susfs_in_*.patch found in ${kp}"
 
-	( cd "$KERNEL_DIR" && apply_patch "$kernel_patch" 1 ) \
+	# 2a. Tree-specific handling of include/linux/sched.h.
+	#
+	#     The upstream susfs4ksu hunks for include/linux/sched.h are written
+	#     against the MIUI 4.19 task_struct KABI layout, where
+	#     ANDROID_KABI_RESERVE(7) sits inside a nested #else/#endif pair and
+	#     ANDROID_KABI_RESERVE(8) is directly followed by
+	#     randomized_struct_fields_end.  The LOS-Munch (LineageOS) tree has a
+	#     flat layout with extra members in between, so those hunks can never
+	#     match -- and upstream hunk #1 would additionally misalign the
+	#     __GENKSYMS versus non-__GENKSYMS member offsets, which breaks the
+	#     KABI contract.
+	#
+	#     We therefore drop include/linux/sched.h from the upstream patch and
+	#     create the two SUSFS fields ourselves.  The field names are identical
+	#     to upstream, so every reference in the rest of the patch resolves
+	#     unchanged and every pre-existing task_struct member keeps its exact
+	#     offset.
+	local sched_filtered="${WORKSPACE}/50_add_susfs_in_${branch}.no-sched.patch"
+	awk '/^diff --git /{ skip = ($0 ~ /a\/include\/linux\/sched\.h b\/include\/linux\/sched\.h/) } !skip{print}' \
+		"$kernel_patch" > "$sched_filtered"
+	kernel_patch="$sched_filtered"
+
+	# 2b. Recreate the task_struct fields that upstream would have created.
+	local sched_h="${KERNEL_DIR}/include/linux/sched.h"
+	if [ -f "$sched_h" ] && ! grep -q 'susfs_task_state' "$sched_h"; then
+		local sched_tmp="${sched_h}.susfs.tmp"
+		awk '{
+			if ($0 == "\trandomized_struct_fields_end") {
+				print "#if defined(CONFIG_KSU_SUSFS)"
+				print "\tu64 susfs_task_state;"
+				print "\tu64 susfs_last_fake_mnt_id;"
+				print "#endif"
+			}
+			print
+		}' "$sched_h" > "$sched_tmp" && mv "$sched_tmp" "$sched_h" \
+			&& ok "added susfs_task_state / susfs_last_fake_mnt_id to task_struct"
+	fi( cd "$KERNEL_DIR" && apply_patch "$kernel_patch" 1 ) \
 		|| die "the SUSFS kernel patch did not apply cleanly.
        This usually means SUSFS_BRANCH does not match your kernel. Detected
        kernel ${kver}, used branch '${branch}'."
