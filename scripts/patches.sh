@@ -939,6 +939,86 @@ PY
 	endgroup
 }
 
+# Some Qualcomm exports cannot be typed by genksyms (the usual culprit is a
+# __packed union passed by value). modpost then reports
+#
+#   WARNING: EXPORT symbol "gsi_write_channel_scratch" [vmlinux] version
+#   generation failed, symbol will not be versioned.
+#
+# and never emits __crc_<sym> -- yet include/linux/export.h already put a
+# kcrctab slot in the object that stores &__crc_<sym>. With ld.lld that dangling
+# reference is fatal:
+#
+#   ld.lld: error: relocation R_AARCH64_ABS32 cannot be used against symbol
+#   '__crc_gsi_write_channel_scratch'; recompile with -fPIC
+#   >>> defined in built-in.a(drivers/platform/msm/gsi/gsi.o)
+#
+# A *weak* zero definition satisfies the relocation and is silently dropped the
+# moment genksyms produces the real one, so the fix is a no-op on toolchains
+# where the export does get versioned. Cost when genksyms still fails: modules
+# importing exactly that symbol see CRC 0 and refuse to load -- which the linker
+# error already prevented for the whole kernel.
+modversions_weak_crc_fix() {
+	group "Giving genksyms' rejects a weak CRC so ld.lld can link vmlinux"
+
+	local spec file sym
+	# <path relative to the kernel tree>:<symbol>, space separated
+	local specs=${MODVERSIONS_CRC_WEAK_SYMS:-drivers/platform/msm/gsi/gsi.c:gsi_write_channel_scratch}
+
+	for spec in $specs; do
+		file="${KERNEL_DIR}/${spec%%:*}"
+		sym="${spec##*:}"
+
+		if [ ! -f "$file" ]; then
+			info "${spec%%:*}: not in this tree; skipping"
+			continue
+		fi
+		# Only act when this file is where the export actually lives, so a
+		# stale entry in the list can never inject a stray symbol.
+		if ! grep -qE "^[[:space:]]*EXPORT_SYMBOL(_GPL)?\(${sym}\)" "$file"; then
+			info "${sym}: not exported from ${spec%%:*}; skipping"
+			continue
+		fi
+		if grep -q "__crc_${sym}\b" "$file"; then
+			info "${sym}: weak CRC already present"
+			continue
+		fi
+
+		python3 - "$file" "$sym" <<'PY'
+import sys
+
+path, sym = sys.argv[1], sys.argv[2]
+with open(path, encoding='utf-8') as fh:
+    text = fh.read()
+
+if f'__crc_{sym}' in text:
+    sys.exit(0)
+
+block = f'''
+/*
+ * genksyms cannot derive a CRC for this export, so modpost leaves
+ * ___kcrctab_{sym} pointing at an undefined __crc_{sym} and ld.lld
+ * rejects the resulting R_AARCH64_ABS32 relocation. A weak definition keeps
+ * the link alive and is overridden by genksyms' strong CRC whenever that one
+ * is generated.
+ */
+unsigned long __crc_{sym} __attribute__((weak));
+'''
+
+if not text.endswith('\n'):
+    text += '\n'
+with open(path, 'w', encoding='utf-8') as fh:
+    fh.write(text + block)
+PY
+
+		grep -q "__crc_${sym}\b" "$file" \
+			|| die "failed to add a weak __crc_${sym} to ${spec%%:*}"
+		ok "weak __crc_${sym} added to ${spec%%:*}"
+	done
+
+	endgroup
+}
+
 # Manual/syscall hook patches for pre-GKI trees, used when the fork expects the
 # hooks to already exist in the kernel source rather than hooking via kprobes.
 hooks_patch_apply() {
@@ -1424,6 +1504,7 @@ if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
 		vendor_werror) vendor_werror_strip ;;
 		cpuidle)      cpuidle_menu_signature_fix ;;
 		mmc_bkops)    mmc_bkops_helper_fix ;;
+		modversions_crc) modversions_weak_crc_fix ;;
 		bbg)              bbg_apply ;;
 		container_cgroup) container_cgroup_patch_apply ;;
 		custom_pre)       custom_patches_apply pre ;;
@@ -1436,6 +1517,7 @@ if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
 			arm64_big_literal_fix
 			arm64_weak_alias_fix
 			vendor_werror_strip
+			modversions_weak_crc_fix
 			cpuidle_menu_signature_fix
 			mmc_bkops_helper_fix
 
