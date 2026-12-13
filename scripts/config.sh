@@ -24,6 +24,11 @@ declare -A DEFAULTS=(
 	[KERNEL_IMAGE_NAME]="Image.gz-dtb"
 	[ARCH]="arm64"
 	[KERNEL_NAME]=""
+	# Full .config used verbatim as the defconfig base (see FULL_CONFIG in
+	# scripts/build.sh); empty means "use arch/${ARCH}/configs/${KERNEL_CONFIG}".
+	[FULL_CONFIG]=""
+	# Release string to impersonate, e.g. the stock "-perf-g<hash>" suffix.
+	[STOCK_LOCALVERSION]=""
 	[ADD_LOCALVERSION_TO_FILENAME]="false"
 	[EXTRA_CMDS]=""
 	[CUSTOM_CMDS]=""
