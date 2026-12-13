@@ -945,21 +945,27 @@ PY
 #   WARNING: EXPORT symbol "gsi_write_channel_scratch" [vmlinux] version
 #   generation failed, symbol will not be versioned.
 #
-# and never emits __crc_<sym> -- yet include/linux/export.h already put a
-# kcrctab slot in the object that stores &__crc_<sym>. With ld.lld that dangling
-# reference is fatal:
+# and never emits __crc_<sym>, so include/linux/export.h's kcrctab slot keeps a
+# .weak reference with nothing behind it. GNU ld resolves an undefined weak to 0
+# and stores that silently -- which is what the stock image did. ld.lld treats it
+# as preemptible instead and refuses to place an ABS32 against it while vmlinux
+# is linked -shared:
 #
 #   ld.lld: error: relocation R_AARCH64_ABS32 cannot be used against symbol
 #   '__crc_gsi_write_channel_scratch'; recompile with -fPIC
-#   >>> defined in built-in.a(drivers/platform/msm/gsi/gsi.o)
 #
-# A *weak* zero definition satisfies the relocation and is silently dropped the
-# moment genksyms produces the real one, so the fix is a no-op on toolchains
-# where the export does get versioned. Cost when genksyms still fails: modules
-# importing exactly that symbol see CRC 0 and refuse to load -- which the linker
-# error already prevented for the whole kernel.
+# Defining the symbol in C does not help (it lands in .bss, still section-based),
+# and .globl in the same file is rejected outright:
+#
+#   error: __crc_gsi_write_channel_scratch changed binding to STB_GLOBAL
+#
+# What does work, verified end to end with ld.lld against this exact asm
+# sequence: mark it *hidden*. Visibility, unlike binding, may be changed after
+# the fact, and a hidden symbol is not preemptible, so lld folds the absolute
+# value into the section and no relocation survives. The stored CRC is then 0,
+# byte-identical to what GNU ld produced for the shipping kernel.
 modversions_weak_crc_fix() {
-	group "Giving genksyms' rejects a weak CRC so ld.lld can link vmlinux"
+	group "Pinning genksyms' rejects to an absolute CRC so ld.lld can link vmlinux"
 
 	local spec file sym
 	# <path relative to the kernel tree>:<symbol>, space separated.
@@ -968,7 +974,7 @@ modversions_weak_crc_fix() {
 
 	case "$specs" in
 		"" | none | None | NONE)
-			info "MODVERSIONS_CRC_WEAK_SYMS=${specs:-empty}; genksyms versions every export in this tree, leaving modpost alone"
+			info "MODVERSIONS_CRC_WEAK_SYMS=${specs:-empty}; nothing pinned, leaving modpost alone"
 			endgroup
 			return 0
 			;;
@@ -989,7 +995,7 @@ modversions_weak_crc_fix() {
 			continue
 		fi
 		if grep -q "__crc_${sym}\b" "$file"; then
-			info "${sym}: weak CRC already present"
+			info "${sym}: CRC pin already present"
 			continue
 		fi
 
@@ -1005,13 +1011,20 @@ if f'__crc_{sym}' in text:
 
 block = f'''
 /*
- * genksyms cannot derive a CRC for this export, so modpost leaves
- * ___kcrctab_{sym} pointing at an undefined __crc_{sym} and ld.lld
- * rejects the resulting R_AARCH64_ABS32 relocation. A weak definition keeps
- * the link alive and is overridden by genksyms' strong CRC whenever that one
- * is generated.
+ * genksyms cannot type this export (a packed union passed by value), so
+ * modpost emits no CRC and this object's ___kcrctab_{sym} slot keeps the
+ * .weak reference that include/linux/export.h emitted, with no definition
+ * behind it. GNU ld folded that to 0, which is what the shipping kernel
+ * stores; ld.lld instead sees a preemptible symbol and rejects the ABS32
+ * relocation when vmlinux is linked -shared.
+ *
+ * Changing the binding here is refused by the integrated assembler, but
+ * visibility may be tightened: hidden makes the symbol non-preemptible, so the
+ * absolute value is folded in at assembly time and no relocation survives.
+ * Result: the kcrctab holds 0, matching the stock image byte for byte.
  */
-unsigned long __crc_{sym} __attribute__((weak));
+__asm__(".hidden __crc_{sym}\\n"
+        ".set    __crc_{sym}, 0\\n");
 '''
 
 if not text.endswith('\n'):
@@ -1021,8 +1034,8 @@ with open(path, 'w', encoding='utf-8') as fh:
 PY
 
 		grep -q "__crc_${sym}\b" "$file" \
-			|| die "failed to add a weak __crc_${sym} to ${spec%%:*}"
-		ok "weak __crc_${sym} added to ${spec%%:*}"
+			|| die "failed to pin __crc_${sym} in ${spec%%:*}"
+		ok "__crc_${sym} pinned absolute in ${spec%%:*}"
 	done
 
 	endgroup
