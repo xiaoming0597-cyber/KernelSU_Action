@@ -292,6 +292,22 @@ for tok in shlex.split(sys.argv[1]):
 				x86_64) ;;
 			esac
 		fi
+	elif ! is_true "${USE_GCC_COMPILER:-false}"; then
+		# clang with an old binutils in the path needs LLVM_IAS=1.
+		#
+		# The top-level Makefile does:
+		#   ifneq ($(LLVM_IAS),1)
+		#   CLANG_FLAGS += -no-integrated-as
+		# so without LLVM_IAS=1 clang writes assembly first and shells out to
+		# $(CROSS_COMPILE)as. The AOSP GCC 4.9 prebuilts ship binutils 2.27,
+		# which rejects the DWARF-5 style `.file "foo.c"` directive that clang
+		# 14 emits, so arch/arm64/kernel/vdso fails with:
+		#   vgettimeofday.s:3: Error: junk at end of line, first unrecognized
+		#   character is `"'
+		#   vgettimeofday.s:3: Error: file number less than one
+		# Letting clang assemble its own output removes binutils from the path
+		# entirely. clang 14's integrated assembler handles 4.19 arm64 asm.
+		MAKE_ARGS+=("LLVM_IAS=1")
 	fi
 }
 
