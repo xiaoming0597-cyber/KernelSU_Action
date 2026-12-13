@@ -16,9 +16,9 @@ jobs:
       - name: Install clang + lld
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang-14 lld-14 binutils-aarch64-linux-gnu
-          clang-14 --version | head -1
-          ld.lld-14 --version
+          sudo apt-get install -y -qq clang lld binutils-aarch64-linux-gnu
+          clang --version | head -1
+          ld.lld --version | head -1
 
       - name: Baseline (expect the exact kernel error)
         run: |
@@ -32,11 +32,11 @@ jobs:
           __CRC_SYMBOL(gsi_write_channel_scratch, "")
           int gsi_write_channel_scratch(void) { return 0; }
           EOF
-          clang-14 --target=aarch64-linux-gnu -c weak.c -o weak.o
+          clang --target=aarch64-linux-gnu -c weak.c -o weak.o
           echo "--- relocs/undefined ---"
-          llvm-objdump-14 -r weak.o 2>/dev/null | tail -5 || true
+          aarch64-linux-gnu-readelf -r weak.o | tail -6
           echo "--- link -shared (this must fail the way vmlinux does) ---"
-          if ld.lld-14 -shared weak.o -o weak.so; then
+          if ld.lld -shared weak.o -o weak.so; then
             echo "UNEXPECTED: baseline linked"
           else
             echo "EXPECTED FAILURE reproduced"
@@ -62,10 +62,10 @@ jobs:
           asm(".globl __crc_gsi_write_channel_scratch\n"
               ".set   __crc_gsi_write_channel_scratch, 0\n");
           EOF
-          clang-14 --target=aarch64-linux-gnu -c fixed.c -o fixed.o
+          clang --target=aarch64-linux-gnu -c fixed.c -o fixed.o
           echo "--- relocs (want none against __crc_) ---"
-          llvm-objdump-14 -r fixed.o | tail -8
-          ld.lld-14 -shared fixed.o -o fixed.so
+          aarch64-linux-gnu-readelf -r fixed.o | tail -8
+          ld.lld -shared fixed.o -o fixed.so
           echo "LINK OK"
           echo "--- kcrctab content (want 00000000) ---"
-          llvm-objdump-14 -s -j '___kcrctab+gsi_write_channel_scratch' fixed.so
+          aarch64-linux-gnu-objdump -s -j '___kcrctab+gsi_write_channel_scratch' fixed.so
