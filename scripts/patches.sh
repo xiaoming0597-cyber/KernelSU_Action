@@ -598,6 +598,82 @@ PY
 	endgroup
 }
 
+# Qualcomm's clock-scaling code in drivers/mmc/core/core.c asks whether the
+# card is busy running background operations before it changes the bus clock:
+#
+#   drivers/mmc/core/core.c:337: error: implicit declaration of function
+#       'mmc_card_doing_bkops' [-Werror,-Wimplicit-function-declaration]
+#
+# The helper is a one-line predicate that upstream and the MIUI tree keep in
+# drivers/mmc/core/card.h next to mmc_card_configured_manual_bkops() and
+# friends, but this tree carries neither the declaration nor a definition
+# anywhere, so the reference is simply dangling. Re-add it where the sibling
+# helpers live, with the standard semantics: EXT_CSD[BKOPS_STATUS] is 0 while
+# the device is idle and 1..3 while it is doing background operations, and
+# card->ext_csd.raw_bkops_status mirrors exactly that byte.
+mmc_bkops_helper_fix() {
+	group "Restoring mmc_card_doing_bkops() for the Qualcomm clock-scaling path"
+
+	local core="${KERNEL_DIR}/drivers/mmc/core/core.c"
+	local cardh="${KERNEL_DIR}/drivers/mmc/core/card.h"
+
+	if [ ! -f "$core" ]; then
+		info "this tree has no drivers/mmc/core/core.c; nothing to do"
+		endgroup; return 0
+	fi
+	if ! grep -q 'mmc_card_doing_bkops' "$core"; then
+		info "core.c does not reference mmc_card_doing_bkops(); nothing to do"
+		endgroup; return 0
+	fi
+
+	# A declaration or definition anywhere else means the tree is already
+	# consistent, and adding a second one would be a redefinition error.
+	if grep -rqs 'mmc_card_doing_bkops(struct' \
+		"${KERNEL_DIR}/drivers/mmc" "${KERNEL_DIR}/include/linux/mmc"; then
+		info "mmc_card_doing_bkops() is already declared in this tree"
+		endgroup; return 0
+	fi
+
+	[ -f "$cardh" ] || die "drivers/mmc/core/card.h not found; cannot place mmc_card_doing_bkops()"
+
+	python3 - "$cardh" <<'PY'
+import sys
+
+path = sys.argv[1]
+with open(path, encoding='utf-8') as fh:
+    text = fh.read()
+
+if 'mmc_card_doing_bkops' in text:
+    sys.exit(0)
+
+helper = '''
+/*
+ * Whether the card is currently busy with background operations. The BKOPS
+ * status byte (EXT_CSD[246]) reads 0 while the device is idle and 1..3 while
+ * it is performing background operations, so anything non-zero means the card
+ * must not have its bus clock changed underneath it.
+ */
+static inline bool mmc_card_doing_bkops(struct mmc_card *card)
+{
+	return card->ext_csd.raw_bkops_status != 0;
+}
+'''
+
+idx = text.rfind('#endif')
+if idx == -1:
+    raise SystemExit('card.h has no trailing #endif')
+text = text[:idx] + helper + '\n' + text[idx:]
+with open(path, 'w', encoding='utf-8') as fh:
+    fh.write(text)
+PY
+
+	grep -q 'mmc_card_doing_bkops(struct mmc_card' "$cardh" \
+		|| die "failed to add mmc_card_doing_bkops() to drivers/mmc/core/card.h"
+
+	ok "declared mmc_card_doing_bkops() in drivers/mmc/core/card.h"
+	endgroup
+}
+
 # Manual/syscall hook patches for pre-GKI trees, used when the fork expects the
 # hooks to already exist in the kernel source rather than hooking via kprobes.
 hooks_patch_apply() {
@@ -1079,6 +1155,7 @@ if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
 		hooks)        hooks_patch_apply ;;
 		insn_include) arm64_insn_include_fix ;;
 		cpuidle)      cpuidle_menu_signature_fix ;;
+		mmc_bkops)    mmc_bkops_helper_fix ;;
 		bbg)              bbg_apply ;;
 		container_cgroup) container_cgroup_patch_apply ;;
 		custom_pre)       custom_patches_apply pre ;;
@@ -1089,6 +1166,7 @@ if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
 			# runs before anything that rewrites fs/ or arch/arm64.
 			arm64_insn_include_fix
 			cpuidle_menu_signature_fix
+			mmc_bkops_helper_fix
 
 			custom_patches_apply pre
 
