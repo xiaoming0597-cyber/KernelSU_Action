@@ -368,8 +368,27 @@ build_kernel() {
 	fi
 
 	info "make -j${jobs} CC=${cc} ${MAKE_ARGS[*]}"
-	make -j"$jobs" CC="$cc" "${MAKE_ARGS[@]}" \
-		|| die "kernel build failed"
+
+	# Vendor 4.19 trees fail one translation unit at a time, and each CI run is
+	# ~20 minutes of wall clock, so a strict "stop at the first error" policy
+	# makes a clang-cleanup pass cost one push per file. With KEEP_GOING the
+	# compiler walks the rest of the tree and we get the complete list in a
+	# single run; the build still fails, it just fails informatively.
+	local keep_args=()
+	if is_true "${KEEP_GOING:-false}"; then
+		keep_args=("-k")
+		info "keep-going enabled: make continues past the first failing file"
+	fi
+
+	BUILD_LOG="${WORKSPACE}/build.log"
+	export BUILD_LOG
+
+	if make -j"$jobs" CC="$cc" "${MAKE_ARGS[@]}" "${keep_args[@]}" 2>&1 | tee "$BUILD_LOG"; then
+		:
+	else
+		summarize_build_errors
+		die "kernel build failed"
+	fi
 
 	if $ccache_active; then
 		info "ccache statistics:"
@@ -379,8 +398,67 @@ build_kernel() {
 	endgroup
 }
 
-# --------------------------------------------------------------- verify ---
+# Collapse the compiler log into the list of files that actually failed, so a
+# keep-going run can be turned into a to-do list without scrolling 20k lines.
+# Prints the object that make choked on plus the first diagnostics for it, which
+# is enough to tell a missing include from a genuine API mismatch.
+summarize_build_errors() {
+	local log="${BUILD_LOG:-}"
+	[ -f "$log" ] || return 0
 
+	group "Build error summary"
+
+	local -a objects=()
+	local line
+	while IFS= read -r line; do
+		objects+=("$line")
+	done < <(grep -oE '\[[^]]*Makefile[^]]*: [^]]*\] Error [0-9]+' "$log" \
+		| sed -E 's/.*: ([^]]*)\] Error [0-9]+/\1/' | sort -u)
+
+	if [ ${#objects[@]} -eq 0 ]; then
+		warn "no per-object failure markers found; the failure is in a link or helper step"
+	else
+		summary "| Failed objects | ${#objects[@]} |"
+		local o
+		for o in "${objects[@]}"; do
+			printf '    - %s\n' "$o"
+		done
+	fi
+
+	local -a diags=()
+	while IFS= read -r line; do
+		diags+=("$line")
+	done < <(grep -E '(error|fatal error): ' "$log" | sed -E 's/^\.\.\///' | sort -u | head -n 60)
+
+	if [ ${#diags[@]} -gt 0 ]; then
+		echo "  first diagnostics:"
+		local d
+		for d in "${diags[@]}"; do
+			printf '    %s\n' "$d"
+		done
+	fi
+
+	# The single most common cause in these vendor trees: a backport that uses
+	# an encoder/helper without pulling in its header. Flag it loudly so the fix
+	# is one include instead of a bisect.
+	if grep -qE "implicit declaration of function '[a-z0-9_]+'|use of undeclared identifier '[A-Z0-9_]+'" "$log"; then
+		warn "looks like missing #include(s) rather than a real code defect -- check the files above against their headers"
+	fi
+
+	if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f "${GITHUB_STEP_SUMMARY}" ]; then
+		{
+			echo "### Build failure summary"
+			echo
+			echo '```'
+			printf '%s\n' "${diags[@]:-no diagnostics captured}"
+			echo '```'
+		} >>"$GITHUB_STEP_SUMMARY" || true
+	fi
+
+	endgroup
+}
+
+# --------------------------------------------------------------- verify ---
 check_output() {
 	if is_true "${DRY_RUN:-false}"; then
 		info "dry-run mode active; skipping build output verification"
