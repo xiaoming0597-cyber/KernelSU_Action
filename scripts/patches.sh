@@ -378,14 +378,26 @@ EOF
 	if [ -f "$internal_h" ] && ! grep -q 'path_umount' "$internal_h"; then
 		python3 - "$internal_h" <<'PY'
 import sys
+
 p = sys.argv[1]
 txt = open(p, 'r', encoding='utf-8').read()
 decl = 'extern int path_umount(struct path *path, int flags);\n'
-idx = txt.rfind('#endif')
-if idx != -1:
-    txt = txt[:idx] + decl + txt[idx:]
+
+# fs/internal.h has no include guard on 4.19 -- its only preprocessor block is
+# `#ifdef CONFIG_BLOCK/#else/#endif`, so "insert before the last #endif" would
+# hide the prototype in the CONFIG_BLOCK=n branch. Only treat a leading
+# #ifndef .. trailing #endif pair as a guard; otherwise append at the end,
+# which sits at top level and is legal to repeat when the header is included
+# more than once.
+guarded = txt.lstrip().startswith('#ifndef') and txt.rstrip().endswith('#endif')
+if guarded:
+    idx = txt.rstrip().rfind('#endif')
+    txt = txt[:idx] + decl + '\n' + txt[idx:]
 else:
-    txt = txt + '\n' + decl
+    if not txt.endswith('\n'):
+        txt += '\n'
+    txt += '\n' + decl
+
 open(p, 'w', encoding='utf-8').write(txt)
 PY
 		ok "declared path_umount() prototype in fs/internal.h"
@@ -546,8 +558,12 @@ else:
     abi_args = m.group(1).count(',') + 1
 
 if abi_args >= 3:
-    print('  info: this tree uses the three-argument governor ABI; leaving menu.c alone')
-    sys.exit(0)
+    # A consistent Android tree has the third parameter everywhere: the header
+    # declares it and cpuidle.c passes it. There is nothing to rewrite, and the
+    # caller must not run the "still three-argument" assertion in this case.
+    print('  info: this tree uses the three-argument governor ABI throughout; '
+          'leaving the governors alone')
+    sys.exit(7)
 
 fixed = 0
 for path in sorted(glob.glob(govdir + '/*.c')):
@@ -583,12 +599,21 @@ for path in sorted(glob.glob(govdir + '/*.c')):
 print(f'  {fixed} governor file(s) rewritten for the two-argument ABI')
 PY
 
+	if [ "$rc" -eq 7 ]; then
+		# Consistent Android ABI: the third parameter is real, not vestigial,
+		# so the mismatch this step exists for cannot occur here.
+		summary "| cpuidle governor ABI | three-argument, consistent |"
+		endgroup
+		return 0
+	fi
 	if [ "$rc" -ne 0 ]; then
 		die "cpuidle governor signature fix failed (exit ${rc})"
 	fi
 
 	# The governor pointer initialiser is the thing that broke; make sure the
-	# file we know about no longer carries a mismatched signature.
+	# file we know about no longer carries a mismatched signature. This only
+	# runs after a rewrite, because a tree that legitimately keeps the
+	# three-argument ABI returns above.
 	local menu="${govdir}/menu.c"
 	if [ -f "$menu" ] && grep -q 'bool \*stop_tick' "$menu"; then
 		die "drivers/cpuidle/governors/menu.c still declares a three-argument select()"
@@ -626,11 +651,16 @@ mmc_bkops_helper_fix() {
 		endgroup; return 0
 	fi
 
-	# A declaration or definition anywhere else means the tree is already
-	# consistent, and adding a second one would be a redefinition error.
-	if grep -rqs 'mmc_card_doing_bkops(struct' \
+	# A declaration, a static inline or even a preprocessor macro anywhere in
+	# the MMC headers means the tree is already consistent, and adding a second
+	# definition would be a redefinition/redefinition-by-macro error. Xiaomi's
+	# 4.19 tree, for instance, defines it as
+	#   #define mmc_card_doing_bkops(c) ((c)->state & MMC_STATE_DOING_BKOPS)
+	# so the check must not be limited to a function prototype, and core.c
+	# itself must be excluded (it is where the only reference lives).
+	if grep -rqs --include='*.h' 'mmc_card_doing_bkops' \
 		"${KERNEL_DIR}/drivers/mmc" "${KERNEL_DIR}/include/linux/mmc"; then
-		info "mmc_card_doing_bkops() is already declared in this tree"
+		info "mmc_card_doing_bkops() is already provided by this tree's headers"
 		endgroup; return 0
 	fi
 
@@ -667,7 +697,7 @@ with open(path, 'w', encoding='utf-8') as fh:
     fh.write(text)
 PY
 
-	grep -q 'mmc_card_doing_bkops(struct mmc_card' "$cardh" \
+	grep -q 'mmc_card_doing_bkops' "$cardh" \
 		|| die "failed to add mmc_card_doing_bkops() to drivers/mmc/core/card.h"
 
 	ok "declared mmc_card_doing_bkops() in drivers/mmc/core/card.h"
