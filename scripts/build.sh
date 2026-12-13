@@ -306,7 +306,7 @@ build_kernel() {
 	jobs=$(cpu_count)
 	cd "$KERNEL_DIR"
 	info "make -j${jobs} CC=${base_cc} ${MAKE_ARGS[*]} ${KERNEL_CONFIG}"
-	make -j"$jobs" CC="$base_cc" "${MAKE_ARGS[@]}" "${KERNEL_CONFIG}" \
+	make -j"$jobs" CC="$base_cc" "${MAKE_ARGS[@]}" defconfig KBUILD_DEFCONFIG="${KERNEL_CONFIG}" \
 		|| die "defconfig generation failed"
 
 	verify_effective_config "${OUT}/.config"
