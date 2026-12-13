@@ -135,6 +135,37 @@ prepare_defconfig() {
 
 # ------------------------------------------------------- effective .config ---
 
+# An `int`/`hex` Kconfig symbol that has no default in the Kconfig file ends up
+# with an empty value in .config. The next `make` runs `conf --syncconfig`,
+# which rejects that value and asks the user for it. A CI runner has no TTY, so
+# conf_askvalue() -> xfgets() reads EOF forever and the build spins on
+# "Error in reading or end of file." until the job hits its timeout -- no object
+# file is ever produced. Detect that state right after `make defconfig` and
+# fail fast with the offending symbol names instead of burning the whole
+# timeout budget.
+check_no_empty_config_values() {
+	local dotconfig=$1
+	[ -f "$dotconfig" ] || die "effective .config not found at ${dotconfig}"
+
+	# An empty value shows up as `CONFIG_FOO=` with nothing after the '='.
+	# String symbols keep their quotes (`CONFIG_FOO=""`), so they never match.
+	local -a empties=()
+	mapfile -t empties < <(grep -E '^CONFIG_[A-Za-z0-9_]+=$' "$dotconfig" | cut -d= -f1 || true)
+
+	[ "${#empties[@]}" -eq 0 ] && return 0
+
+	warn "effective .config has ${#empties[@]} symbol(s) with an empty value:"
+	for s in "${empties[@]}"; do
+		warn "  ${s}"
+	done
+	die "the symbols above have no default in the Kconfig file and were not set
+   in the defconfig. 'make defconfig' leaves them empty, and the following
+   'make' runs 'conf --syncconfig', which prompts for them. CI has no TTY, so
+   conf reads EOF forever and the build hangs until the job times out.
+   Fix: give each symbol an explicit value via EXTRA_DEFCONFIG in the config
+   file (for example CONFIG_LITTLE_CPU_MASK=15), then re-run."
+}
+
 # Verify that critical Kconfig symbols actually survived `make <defconfig>`
 # rather than being silently dropped by unmet dependencies.
 verify_effective_config() {
@@ -308,6 +339,8 @@ build_kernel() {
 	info "make -j${jobs} CC=${base_cc} ${MAKE_ARGS[*]} ${KERNEL_CONFIG}"
 	make -j"$jobs" CC="$base_cc" "${MAKE_ARGS[@]}" defconfig KBUILD_DEFCONFIG="${KERNEL_CONFIG}" \
 		|| die "defconfig generation failed"
+
+	check_no_empty_config_values "${OUT}/.config"
 
 	verify_effective_config "${OUT}/.config"
 
