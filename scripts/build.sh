@@ -305,6 +305,84 @@ verify_effective_config() {
 	ok "effective .config verified"
 }
 
+# Xiaomi's public OSS snapshot is not the tree the phone shipped with: several
+# vendor drivers behind symbols the stock .config enables simply do not exist
+# there, so `make defconfig` silently drops those symbols (unknown symbol) and
+# the resulting kernel is missing hardware support the device needs at boot.
+# report_config_drift() diffs the config we asked for against the one Kconfig
+# produced and prints what went missing, so a build that is structurally
+# incomplete is visible in the log *before* anyone flashes it.
+report_config_drift() {
+	local want=$1 have=$2 out="${WORKSPACE}/diagnostics/config-drift.txt"
+	[ -f "$want" ] && [ -f "$have" ] || return 0
+
+	python3 - "$want" "$have" "$out" <<'PY' || true
+import re
+import sys
+
+want_path, have_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def parse(path):
+    cfg = {}
+    for line in open(path, encoding='utf-8', errors='replace'):
+        line = line.strip()
+        if line.startswith('CONFIG_') and '=' in line:
+            key, val = line.split('=', 1)
+            cfg[key] = val
+        elif line.startswith('# CONFIG_') and line.endswith(' is not set'):
+            cfg[line[2:-11].strip()] = 'n'
+    return cfg
+
+want, have = parse(want_path), parse(have_path)
+
+# Toolchain and debug-metadata symbols legitimately differ between the build
+# host that produced the stock .config and this runner.
+IGNORE = (
+    'CONFIG_CC_', 'CONFIG_GCC_', 'CONFIG_CLANG_', 'CONFIG_LD_', 'CONFIG_AS_',
+    'CONFIG_LLD_', 'CONFIG_HAVE_', 'CONFIG_PAHOLE_', 'CONFIG_DEBUG_INFO',
+    'CONFIG_LOCALVERSION', 'CONFIG_IKHEADERS', 'CONFIG_SYSTEM_TRUSTED',
+    'CONFIG_SYSTEM_REVOCATION', 'CONFIG_MODULE_SIG_KEY',
+)
+VENDOR = re.compile(r'CONFIG_(HWCONF|FIRE_WATCHDOG|MI[A-Z0-9_]*|MIHW|XIAOMI|'
+                    r'BOOTUP_RECLAIM|RWSEM_PRIO_AWARE|QCOM_[A-Z0-9_]*|'
+                    r'MSM_[A-Z0-9_]*|TOUCHSCREEN_FTS|FINGERPRINT)')
+
+missing, vendor = [], []
+for key, val in want.items():
+    if val not in ('y', 'm'):
+        continue
+    if key.startswith(IGNORE):
+        continue
+    if have.get(key) in ('y', 'm'):
+        continue
+    (vendor if VENDOR.match(key) else missing).append((key, val, have.get(key, 'absent')))
+
+lines = []
+lines.append(f'# wanted {sum(1 for v in want.values() if v in ("y","m"))} enabled symbols, '
+             f'got {sum(1 for v in have.values() if v in ("y","m"))}')
+lines.append(f'# {len(vendor)} vendor-driver symbol(s) dropped by this source tree')
+for key, val, got in vendor:
+    lines.append(f'- {key}={val}  -> {got}')
+lines.append(f'# {len(missing)} other symbol(s) dropped')
+for key, val, got in missing:
+    lines.append(f'- {key}={val}  -> {got}')
+
+with open(out_path, 'w', encoding='utf-8') as fh:
+    fh.write('\n'.join(lines) + '\n')
+
+print(f'  config drift: {len(vendor)} vendor-driver symbol(s), '
+      f'{len(missing)} other(s); full list in diagnostics/config-drift.txt')
+for key, val, got in vendor[:25]:
+    print(f'    vendor: {key}={val} -> {got}')
+if len(vendor) > 25:
+    print(f'    ... {len(vendor) - 25} more vendor symbols')
+for key, val, got in missing[:15]:
+    print(f'    other:  {key}={val} -> {got}')
+if len(missing) > 15:
+    print(f'    ... {len(missing) - 15} more')
+PY
+}
+
 # ----------------------------------------------------------------- build ---
 
 declare -a MAKE_ARGS=()
@@ -403,6 +481,8 @@ build_kernel() {
 	check_no_empty_config_values "${OUT}/.config"
 
 	verify_effective_config "${OUT}/.config"
+
+	report_config_drift "${WORKSPACE}/defconfig.orig" "${OUT}/.config"
 
 	if is_true "${DRY_RUN:-false}"; then
 		ok "dry-run complete: patches and effective .config verified; skipping compilation"
