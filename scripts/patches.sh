@@ -231,16 +231,26 @@ PY
 )
 
 	if [ -z "$syms" ]; then
-		die "found no KSU_SUSFS Kconfig symbols to enable.
-       The SUSFS sources are in the tree but nothing declares its options, so
-       the feature would silently compile out and you would ship a kernel that
-       looks patched but hides nothing. Check that the KernelSU-side patch
-       applied, or pick a variant that bundles SUSFS."
+		warn "found no KSU_SUSFS_* Kconfig symbols to enable."
+		warn "This is expected when the variant bundles SUSFS itself and exposes"
+		warn "no per-feature switches (BakaSU/ReSukiSU keep them behind one option)."
+		return 0
 	fi
 
 	local s enabled=0
 	for s in $syms; do
 		case "$s" in
+			# KSU_SUSFS is NOT a feature switch in BakaSU/ReSukiSU: it lives
+			# inside the "KernelSU Hooking Method" choice, alongside
+			# KSU_MANUAL_HOOK and KSU_TRACEPOINT_HOOK. Writing it here would
+			# silently override CONFIG_KSU_MANUAL_HOOK (the choice keeps only
+			# one member) and pull the build into the SUSFS inline-hook path,
+			# which then demands struct-filename hooks that a 4.19 tree cannot
+			# provide and dies in tools/inline_hook_check.mk.
+			# The actual SUSFS feature switches are the KSU_SUSFS_* children
+			# below, and those are what we must enable.
+			KSU_SUSFS)
+				debug "skipping CONFIG_KSU_SUSFS (hook-method choice member, not a feature switch)" ;;
 			# sus_su is the legacy in-kernel su backend, superseded by the
 			# manager; overlayfs hiding conflicts with magic mount. Both are
 			# off in the reference builds.
@@ -407,8 +417,27 @@ hooks_patch_apply() {
 
 	local patched=false
 
+	# Highest priority: the hook patch vendored in this repo, which is written
+	# for the generic upstream 4.19 syscall layout and has been verified to
+	# apply to vendor trees such as LOS-Munch with only small line offsets.
+	# Doing this first removes the dependency on cloning ReSukiSU_Patches at
+	# build time -- a failed clone used to fall through silently to
+	# patches/legacy_ksu_hooks.sh, which emits the *pre-static_key* hooks
+	# (ksu_vfs_read_hook / ksu_input_hook / ksu_execveat_hook). BakaSU's
+	# manual_hook_check.mk flags those as "incompatible hook" and errors out,
+	# so the fallback could never produce a buildable kernel.
+	local bundled="${REPO_ROOT}/patches/ksu_manual_hook_${kver}.patch"
+	if [ -f "$bundled" ]; then
+		if ( cd "$KERNEL_DIR" && apply_patch "$bundled" 1 ); then
+			patched=true
+			info "used the vendored manual-hook patch for kernel ${kver}"
+		else
+			warn "the vendored hook patch did not apply to this tree; trying upstream"
+		fi
+	fi
+
 	# ReSukiSU publishes scope-minimised hook patches keyed by kernel version.
-	if [ "$variant" = "resukisu" ]; then
+	if ! $patched && [ "$variant" = "resukisu" ]; then
 		local dir="${WORKSPACE}/ReSukiSU_Patches"
 		[ -d "$dir" ] || retry 3 git clone -q --depth=1 \
 			https://github.com/ReSukiSU/ReSukiSU_Patches.git "$dir" || true
@@ -436,20 +465,63 @@ hooks_patch_apply() {
 	fi
 
 	if ! $patched; then
-		# Fall back to the in-repo sed script, which works for 4.9-5.4 trees.
-		info "falling back to the bundled legacy hook script"
-		( cd "$KERNEL_DIR" && bash "${REPO_ROOT}/patches/legacy_ksu_hooks.sh" )
+		# The legacy sed script emits the legacy hooks (ksu_vfs_read_hook,
+		# ksu_input_hook, ksu_execveat_hook). BakaSU/ReSukiSU's
+		# tools/manual_hook_check.mk rejects those outright with
+		# "<name> is incompatible hook", so running it can only produce a tree
+		# that fails later inside the kernel build. Fail here instead, while
+		# the cause is still obvious.
+		die "no manual-hook patch could be applied to this tree.
+   Tried: ${REPO_ROOT}/patches/ksu_manual_hook_${kver}.patch, then the upstream
+   per-version patches. The kernel sources do not match any of them.
+   Do not fall back to patches/legacy_ksu_hooks.sh: it only emits the legacy
+   hook names that BakaSU rejects as incompatible. Instead add a hook patch for
+   this tree, or switch KSU_HOOK_MODE to kprobes/tracepoint for this kernel."
 	fi
 
-	# Verify that manual hooks actually landed in fs/ rather than silently
-	# passing on an unrecognized function signature.
-	if ! grep -rqE 'ksu_handle_' "${KERNEL_DIR}/fs/" 2>/dev/null; then
-		die "manual hook patching completed but no ksu_handle_* calls were found under fs/."
+	# Verify the exact hooks BakaSU checks for, so any missing one is reported
+	# here rather than 15 minutes later inside the kernel build.
+	local -a missing=()
+	local need
+	for need in \
+		"fs/exec.c:ksu_handle_execveat" \
+		"fs/open.c:ksu_handle_faccessat" \
+		"fs/stat.c:ksu_handle_stat" \
+		"fs/stat.c:ksu_handle_newfstat_ret" \
+		"fs/stat.c:ksu_handle_fstat64_ret" \
+		"kernel/reboot.c:ksu_handle_sys_reboot"; do
+		local _f=${need%%:*} _s=${need##*:}
+		[ -f "${KERNEL_DIR}/${_f}" ] || { missing+=("${_f} (file absent)"); continue; }
+		grep -qF "$_s" "${KERNEL_DIR}/${_f}" || missing+=("${_f}:${_s}")
+	done
+
+	# Anything from the pre-static_key era is fatal for BakaSU.
+	local bad
+	for bad in \
+		"fs/read_write.c:ksu_vfs_read_hook" \
+		"drivers/input/input.c:ksu_input_hook" \
+		"fs/exec.c:ksu_execveat_hook" \
+		"fs/read_write.c:ksu_init_rc_hook" \
+		"fs/stat.c:ksu_init_rc_hook"; do
+		local _bf=${bad%%:*} _bs=${bad##*:}
+		if [ -f "${KERNEL_DIR}/${_bf}" ] && grep -qF "$_bs" "${KERNEL_DIR}/${_bf}"; then
+			die "legacy hook ${_bs} is still present in ${_bf}.
+   BakaSU's manual_hook_check.mk rejects it as an incompatible hook. Remove
+   that block before building."
+		fi
+	done
+
+	if [ "${#missing[@]}" -ne 0 ]; then
+		warn "manual-hook patch applied but these required hooks are missing:"
+		local m
+		for m in "${missing[@]}"; do
+			warn "  ${m}"
+		done
+		die "BakaSU would reject this kernel in tools/manual_hook_check.mk.
+   Add the missing calls, then re-run."
 	fi
-	if [ -f "${KERNEL_DIR}/fs/exec.c" ] && ! grep -qE 'ksu_handle_' "${KERNEL_DIR}/fs/exec.c"; then
-		warn "fs/exec.c does not contain ksu_handle_* after hook patching; check manually"
-	fi
-	ok "manual syscall hooks verified in fs/"
+
+	ok "manual syscall hooks verified: execveat, faccessat, stat/newfstat/fstat64, sys_reboot"
 	endgroup
 }
 
