@@ -77,6 +77,42 @@ jobs:
           echo "C exit=$?"
           aarch64-linux-gnu-objdump -s -j '___kcrctab+gsi_write_channel_scratch' c.so || true
 
+      - name: E - hidden absolute appended in the SAME TU as the weak ref
+        run: |
+          cd probe
+          cat > e_self.c <<'EOF'
+          #define __CRC_SYMBOL(sym, sec)						\
+          	asm("	.section \"___kcrctab" sec "+" #sym "\", \"a\"	\n"	\
+          	    "	.weak	__crc_" #sym "				\n"	\
+          	    "	.long	__crc_" #sym "				\n"	\
+          	    "	.previous					\n");
+          __CRC_SYMBOL(gsi_write_channel_scratch, "")
+          int gsi_write_channel_scratch(void) { return 0; }
+          asm(".hidden __crc_gsi_write_channel_scratch\n"
+              ".set    __crc_gsi_write_channel_scratch, 0\n");
+          EOF
+          set +e
+          clang --target=aarch64-linux-gnu -c e_self.c -o e_self.o
+          echo "E compile exit=$?"
+          aarch64-linux-gnu-readelf -s e_self.o | grep __crc_ || true
+          ld.lld -shared e_self.o -o e.so
+          echo "E link exit=$?"
+          aarch64-linux-gnu-objdump -s -j '___kcrctab+gsi_write_channel_scratch' e.so || true
+
+      - name: F - hidden absolute in another TU
+        run: |
+          cd probe
+          cat > abs_hidden.c <<'EOF'
+          asm(".globl __crc_gsi_write_channel_scratch\n"
+              ".hidden __crc_gsi_write_channel_scratch\n"
+              ".set   __crc_gsi_write_channel_scratch, 0\n");
+          EOF
+          set +e
+          clang --target=aarch64-linux-gnu -c abs_hidden.c -o abs_hidden.o
+          ld.lld -shared weak.o abs_hidden.o -o f.so
+          echo "F link exit=$?"
+          aarch64-linux-gnu-objdump -s -j '___kcrctab+gsi_write_channel_scratch' f.so || true
+
       - name: D - relocatable stage first, like cmd_modversions_c does
         run: |
           cd probe
