@@ -407,6 +407,86 @@ hide_stuff_apply() {
 	endgroup
 }
 
+# Some vendor 4.19 arm64 trees carry backports that use the aarch64_insn_*()
+# encoder helpers without adding `#include <asm/insn.h>`. Under GCC that is only
+# a warning, but clang promotes implicit function declarations to an error and
+# the enum constants (AARCH64_INSN_REGTYPE_RD, AARCH64_INSN_MOVEWIDE_KEEP, ...)
+# hard-fail as undeclared identifiers.
+#
+# On LOS-Munch this breaks arch/arm64/kernel/module-plts.c as soon as
+# CONFIG_ARM64_ERRATUM_843419=y pulls module_emit_veneer_for_adrp() into the
+# build:
+#
+#   module-plts.c:59:7: error: implicit declaration of function
+#       'aarch64_insn_decode_register' [-Werror,-Wimplicit-function-declaration]
+#   module-plts.c:59:36: error: use of undeclared identifier 'AARCH64_INSN_REGTYPE_RD'
+#   make[2]: *** [scripts/Makefile.build:338: arch/arm64/kernel/module-plts.o] Error 1
+#
+# The declarations do exist in arch/arm64/include/asm/insn.h, so the fix is to
+# add the missing include rather than to disable -Werror or drop the erratum.
+# Scan every arm64 C file so sibling offenders (kvm, bpf jit, patching) are
+# covered by the same pass instead of failing one CI run at a time.
+arm64_insn_include_fix() {
+	group "Ensuring <asm/insn.h> is included wherever aarch64_insn_* is used"
+
+	local root="${KERNEL_DIR}/arch/arm64"
+	if [ ! -d "$root" ]; then
+		warn "arch/arm64 not found; skipping the insn.h include fix"
+		endgroup; return 0
+	fi
+
+	local f ln fixed=0
+	local -a offenders=()
+
+	while IFS= read -r f; do
+		[ -n "$f" ] || continue
+		# Already declared properly.
+		grep -q '#include <asm/insn\.h>' "$f" && continue
+		# Only touch files that actually reference the encoder API.
+		grep -qE '\baarch64_insn_[a-z_]+\s*\(|AARCH64_INSN_[A-Z0-9_]+' "$f" || continue
+		offenders+=("$f")
+	done < <(find "$root" -type f -name '*.c' -not -path '*/include/*' 2>/dev/null | sort)
+
+	if [ ${#offenders[@]} -eq 0 ]; then
+		info "every arm64 source that uses aarch64_insn_* already includes asm/insn.h"
+		endgroup; return 0
+	fi
+
+	for f in "${offenders[@]}"; do
+		# Insert after the last include of the prologue block, which keeps the
+		# linux/*-then-asm/* grouping the kernel style expects.
+		ln=$(head -n 80 "$f" | grep -n '^#include' | tail -n 1 | cut -d: -f1)
+		if [ -z "$ln" ]; then
+			warn "no include block found in ${f#"$KERNEL_DIR"/}; cannot add asm/insn.h"
+			continue
+		fi
+
+		awk -v ln="$ln" '
+			NR == ln { print; print ""; print "#include <asm/insn.h>"; next }
+			{ print }
+		' "$f" > "${f}.insnfix" && mv "${f}.insnfix" "$f" || {
+			rm -f "${f}.insnfix"
+			die "failed to patch ${f#"$KERNEL_DIR"/}"
+		}
+
+		grep -q '#include <asm/insn\.h>' "$f" \
+			|| die "asm/insn.h include did not land in ${f#"$KERNEL_DIR"/}"
+		info "added <asm/insn.h> to ${f#"$KERNEL_DIR"/}"
+		fixed=$((fixed + 1))
+	done
+
+	# The erratum path is the one that actually bit us; make its absence fatal
+	# so a silent include miss can never burn another full CI run.
+	local plts="${KERNEL_DIR}/arch/arm64/kernel/module-plts.c"
+	if [ -f "$plts" ]; then
+		grep -q '#include <asm/insn\.h>' "$plts" \
+			|| die "arch/arm64/kernel/module-plts.c still lacks asm/insn.h"
+	fi
+
+	ok "patched ${fixed} file(s) missing <asm/insn.h>"
+	endgroup
+}
+
 # Manual/syscall hook patches for pre-GKI trees, used when the fork expects the
 # hooks to already exist in the kernel source rather than hooking via kprobes.
 hooks_patch_apply() {
@@ -886,12 +966,17 @@ if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
 		path_umount)  path_umount_apply ;;
 		hide_stuff)   hide_stuff_apply ;;
 		hooks)        hooks_patch_apply ;;
+		insn_include) arm64_insn_include_fix ;;
 		bbg)              bbg_apply ;;
 		container_cgroup) container_cgroup_patch_apply ;;
 		custom_pre)       custom_patches_apply pre ;;
 		custom_post)      custom_patches_apply post ;;
 		kpm)              kpm_patch_image "$2" ;;
 		all)
+			# Pure source-compatibility fix with no KSU/SUSFS dependency, so it
+			# runs before anything that rewrites fs/ or arch/arm64.
+			arm64_insn_include_fix
+
 			custom_patches_apply pre
 
 			# Order matters and this is the tested one (4.19 + SukiSU builtin
