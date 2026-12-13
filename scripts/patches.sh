@@ -511,6 +511,104 @@ arm64_insn_include_fix() {
 	endgroup
 }
 
+# arm64 has no 128-bit vector immediate, so a constant wider than 64 bits has to
+# be materialised through a literal pool -- which is what
+#
+#   ldr q8, =0x30000000200000001
+#
+# asks the assembler to synthesise. GCC's gas accepts it, and so does the clang
+# that built this phone (CONFIG_CLANG_VERSION=100007), but clang 14's integrated
+# assembler rejects the 96-bit value outright:
+#
+#   arch/arm64/crypto/aes-modes.S:235:11: error: literal value out of range
+#       for directive
+#     ldr q8, =0x30000000200000001
+#
+# arch/arm64/crypto/Makefile always builds aes-ce.o (AES_CE), so this is a hard
+# stop, not an optional feature. Rewrite such loads into the equivalent
+# GPR + INS sequence that every assembler accepts, preserving the exact lanes.
+arm64_big_literal_fix() {
+	group "Rewriting arm64 vector literals wider than 64 bits"
+
+	local root="${KERNEL_DIR}/arch/arm64"
+	if [ ! -d "$root" ]; then
+		warn "arch/arm64 not found; skipping the big-literal fix"
+		endgroup; return 0
+	fi
+
+	local rc=0
+	python3 - "$root" <<'PY' || rc=$?
+import glob
+import os
+import re
+import sys
+
+root = sys.argv[1]
+PAT = re.compile(r'^([ \t]*)ldr\s+q(\d+)\s*,\s*=0x([0-9a-fA-F]+)\s*(?:/\*(.*?)\*/)?\s*$')
+total = 0
+changed = 0
+
+for path in sorted(glob.glob(os.path.join(root, '**', '*.S'), recursive=True)):
+    with open(path, encoding='utf-8', errors='replace') as fh:
+        lines = fh.readlines()
+
+    out, touched = [], False
+    for lineno, line in enumerate(lines, 1):
+        m = PAT.match(line.rstrip('\n'))
+        if not m:
+            out.append(line)
+            continue
+        indent, reg, hexval = m.group(1), m.group(2), m.group(3)
+        value = int(hexval, 16)
+        if value < (1 << 64):
+            out.append(line)          # fits in a .quad; nothing to do
+            continue
+        if value >= (1 << 128):
+            print(f'  error: {path}:{lineno}: literal exceeds 128 bits')
+            sys.exit(4)
+        low = value & ((1 << 64) - 1)
+        high = value >> 64
+        words = [(low >> (32 * i)) & 0xFFFFFFFF for i in range(2)] + \
+                [(high >> (32 * i)) & 0xFFFFFFFF for i in range(2)]
+
+        # Scratch GPR: ip0 unless the surrounding code already uses it.
+        window = ''.join(lines[max(0, lineno - 12):lineno + 12])
+        if re.search(r'\bx16\b', window) and not re.search(r'\bx17\b', window):
+            scratch = 'x17'
+        elif re.search(r'\bx16\b', window) and re.search(r'\bx17\b', window):
+            print(f'  error: {path}:{lineno}: x16 and x17 both live; '
+                  'refusing to guess a scratch register')
+            sys.exit(5)
+        else:
+            scratch = 'x16'
+
+        out.append(f'{indent}/* 0x{hexval} does not fit a vector immediate; '
+                   'materialised for clang 14 */\n')
+        for half in (0, 1):
+            lo, hi = words[2 * half], words[2 * half + 1]
+            out.append(f'{indent}mov\t{scratch}, #{lo}\n')
+            if hi:
+                out.append(f'{indent}movk\t{scratch}, #{hi}, lsl #32\n')
+            out.append(f'{indent}ins\tv{reg}.d[{half}], {scratch}\n')
+        touched = True
+        total += 1
+        print(f'  rewrote {path}:{lineno}: v{reg} 0x{hexval} '
+              f'-> lanes {words[0]},{words[1]},{words[2]},{words[3]} via {scratch}')
+
+    if touched:
+        with open(path, 'w', encoding='utf-8') as fh:
+            fh.writelines(out)
+        changed += 1
+
+print(f'  {total} literal(s) rewritten in {changed} file(s)')
+PY
+
+	if [ "$rc" -ne 0 ]; then
+		die "arm64 big-literal rewrite failed (exit ${rc})"
+	fi
+	endgroup
+}
+
 # Some vendor 4.19 trees are hybrids: drivers/cpuidle/governors/menu.c carries
 # Android's three-argument select() callback (drv, dev, bool *stop_tick) while
 # include/linux/cpuidle.h and drivers/cpuidle/cpuidle.c still use the upstream
@@ -1184,6 +1282,7 @@ if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
 		hide_stuff)   hide_stuff_apply ;;
 		hooks)        hooks_patch_apply ;;
 		insn_include) arm64_insn_include_fix ;;
+		big_literal)  arm64_big_literal_fix ;;
 		cpuidle)      cpuidle_menu_signature_fix ;;
 		mmc_bkops)    mmc_bkops_helper_fix ;;
 		bbg)              bbg_apply ;;
@@ -1195,6 +1294,7 @@ if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
 			# Pure source-compatibility fix with no KSU/SUSFS dependency, so it
 			# runs before anything that rewrites fs/ or arch/arm64.
 			arm64_insn_include_fix
+			arm64_big_literal_fix
 			cpuidle_menu_signature_fix
 			mmc_bkops_helper_fix
 
