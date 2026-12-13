@@ -115,7 +115,7 @@ susfs_apply() {
 			print
 		}' "$sched_h" > "$sched_tmp" && mv "$sched_tmp" "$sched_h" \
 			&& ok "added susfs_task_state / susfs_last_fake_mnt_id to task_struct"
-	fi(
+	fi
 	( cd "$KERNEL_DIR" && apply_patch "$kernel_patch" 1 ) \
 		|| die "the SUSFS kernel patch did not apply cleanly.
        This usually means SUSFS_BRANCH does not match your kernel. Detected
