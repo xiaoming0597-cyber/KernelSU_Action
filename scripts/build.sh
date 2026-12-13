@@ -184,6 +184,23 @@ verify_effective_config() {
 		fi
 	}
 
+	# Symbols that must stay off because the corresponding vendor code cannot be
+	# built against this tree at all; catching it here costs seconds instead of
+	# killing the build in the middle of drivers/.
+	_off() {
+		local sym=$1 reason=$2 val
+		val=$(kconf_get "$dotconfig" "$sym")
+		if [ "$val" = "y" ] || [ "$val" = "m" ]; then
+			warn "effective .config has ${sym}=${val} (${reason})"
+			failures=$((failures + 1))
+		fi
+	}
+
+	local sym
+	for sym in ${MUST_BE_OFF:-}; do
+		_off "$sym" "listed in MUST_BE_OFF"
+	done
+
 	if [ "${KSU_VARIANT:-none}" != "none" ]; then
 		_req CONFIG_KSU "KSU_VARIANT=${KSU_VARIANT}"
 	fi
@@ -257,7 +274,7 @@ verify_effective_config() {
 		fi
 	fi
 
-	[ "$failures" -eq 0 ] || die "${failures} required Kconfig symbol(s) were dropped during defconfig expansion; check dependencies or see diagnostics/effective.config"
+	[ "$failures" -eq 0 ] || die "${failures} Kconfig check(s) failed after defconfig expansion (a required symbol was dropped, or a forbidden one came back); see diagnostics/effective.config"
 	ok "effective .config verified"
 }
 
