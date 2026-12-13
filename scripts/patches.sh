@@ -962,8 +962,17 @@ modversions_weak_crc_fix() {
 	group "Giving genksyms' rejects a weak CRC so ld.lld can link vmlinux"
 
 	local spec file sym
-	# <path relative to the kernel tree>:<symbol>, space separated
-	local specs=${MODVERSIONS_CRC_WEAK_SYMS:-drivers/platform/msm/gsi/gsi.c:gsi_write_channel_scratch}
+	# <path relative to the kernel tree>:<symbol>, space separated.
+	# Explicit "-" (not ":-") so an intentional empty/none really disables it.
+	local specs=${MODVERSIONS_CRC_WEAK_SYMS-drivers/platform/msm/gsi/gsi.c:gsi_write_channel_scratch}
+
+	case "$specs" in
+		"" | none | None | NONE)
+			info "MODVERSIONS_CRC_WEAK_SYMS=${specs:-empty}; genksyms versions every export in this tree, leaving modpost alone"
+			endgroup
+			return 0
+			;;
+	esac
 
 	for spec in $specs; do
 		file="${KERNEL_DIR}/${spec%%:*}"

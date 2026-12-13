@@ -114,6 +114,15 @@ declare -A DEFAULTS=(
 	# carry the directory and still compile none of it). See check_output().
 	[REQUIRE_DISPLAY_TECHPACK]="false"
 
+	# <path>:<symbol> pairs that genksyms refuses to type, so modpost emits no
+	# __crc_<sym> and ld.lld cannot satisfy the kcrctab's ABS32 relocation.
+	# The fix injects a weak CRC into the exporting file -- correct on trees
+	# where genksyms really fails, actively harmful where it succeeds (the .bss
+	# weak definition shadows the linker script's absolute value and the ABS32
+	# relocation becomes unresolvable again). Set to "none" for stock-ABI trees
+	# that version every export by themselves. See modversions_weak_crc_fix().
+	[MODVERSIONS_CRC_WEAK_SYMS]="drivers/platform/msm/gsi/gsi.c:gsi_write_channel_scratch"
+
 	# Graft a vendor techpack subtree into a tree that lost it. See techpack.sh:
 	# munch-s-oss is the exact stock 4.19.157 ABI but ships techpack/stub only,
 	# while its sibling alioth-r-oss keeps techpack/{display,video,camera}.
