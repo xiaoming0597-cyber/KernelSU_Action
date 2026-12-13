@@ -37,7 +37,10 @@ prepare_defconfig() {
 			*) full="${REPO_ROOT}/${full}" ;;
 		esac
 		[ -f "$full" ] || die "FULL_CONFIG not found: ${FULL_CONFIG}"
-		cp "$full" "$DEFCONFIG_PATH" || die "cannot install FULL_CONFIG into ${DEFCONFIG_PATH}"
+		# Strip CR: a config lifted on Windows is CRLF, kconfig's strstrip happens
+		# to tolerate the trailing byte, but the resulting .config then differs
+		# from the dump by one byte per line and every drift report reads as noise.
+		tr -d '\r' < "$full" > "$DEFCONFIG_PATH" || die "cannot install FULL_CONFIG into ${DEFCONFIG_PATH}"
 		info "base config taken from ${FULL_CONFIG} ($(grep -cE '^CONFIG_' "$full") enabled symbols)"
 	fi
 
