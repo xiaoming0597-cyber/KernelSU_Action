@@ -511,6 +511,143 @@ arm64_insn_include_fix() {
 	endgroup
 }
 
+# arch/arm64/lib/memcpy.S carries a fossil:
+#
+#   .weak memcpy
+#   ENTRY(__memcpy)
+#   ENTRY(memcpy)
+#
+# ENTRY() expands to `.globl memcpy`, so the weak binding is overridden two lines
+# later and the symbol has always ended up global -- gas quietly accepts the
+# rebinding, clang's integrated assembler refuses it:
+#
+#   /tmp/memcpy-b2d705.s:819:1: error: memcpy changed binding to STB_GLOBAL
+#
+# Dropping the stray `.weak` therefore does not change the object at all; it only
+# stops the assembler from complaining about an intent the file never had. Do it
+# for every string function in arch/arm64/lib that still has the pattern.
+arm64_weak_alias_fix() {
+	group "Dropping .weak directives that ENTRY() immediately overrides"
+
+	local lib="${KERNEL_DIR}/arch/arm64/lib"
+	if [ ! -d "$lib" ]; then
+		warn "arch/arm64/lib not found; skipping the weak-alias fix"
+		endgroup; return 0
+	fi
+
+	local rc=0
+	python3 - "$lib" <<'PY' || rc=$?
+import glob
+import os
+import re
+import sys
+
+lib = sys.argv[1]
+total = 0
+
+for path in sorted(glob.glob(os.path.join(lib, '*.S'))):
+    with open(path, encoding='utf-8', errors='replace') as fh:
+        lines = fh.readlines()
+    text = ''.join(lines)
+
+    # Only touch a `.weak X` whose symbol this same file also ENTRY()s; anything
+    # else (a genuine weak fallback) must stay weak.
+    entrys = set(re.findall(r'^\s*ENTRY\s*\(\s*(\w+)\s*\)', text, re.M))
+    entrys |= set(re.findall(r'^\s*SYM_FUNC_START\s*\(\s*(\w+)\s*\)', text, re.M))
+
+    out, changed = [], False
+    for line in lines:
+        m = re.match(r'^(\s*)\.weak\s+(\w+)\s*$', line.rstrip('\n'))
+        if m and m.group(2) in entrys:
+            out.append(f'{m.group(1)}/* .weak {m.group(2)} dropped: ENTRY() makes '
+                       f'it global anyway and clang rejects the rebinding */\n')
+            changed = True
+            total += 1
+            continue
+        out.append(line)
+
+    if changed:
+        with open(path, 'w', encoding='utf-8') as fh:
+            fh.writelines(out)
+        print(f'  fixed {path}')
+
+print(f'  {total} .weak directive(s) dropped')
+PY
+
+	if [ "$rc" -ne 0 ]; then
+		die "arm64 weak-alias fix failed (exit ${rc})"
+	fi
+	endgroup
+}
+
+# Vendor subdirectory Makefiles sometimes force -Werror locally:
+#
+#   drivers/vservices/Makefile: ccflags-y += -Werror
+#
+# and then any diagnostic a newer clang adds by default becomes fatal, e.g.
+#
+#   drivers/vservices/session.c:1907:23: error: variable 'transport' set but not
+#       used [-Werror,-Wunused-but-set-variable]
+#
+# Those flags exist to discipline code the vendor still controls, not to stop a
+# third party from rebuilding the tree with a different compiler. Strip -Werror
+# from the vendor Makefiles so such warnings stay warnings.
+vendor_werror_strip() {
+	group "Removing hard -Werror from vendor subdirectory Makefiles"
+
+	local rc=0
+	python3 - "${KERNEL_DIR}/drivers" <<'PY' || rc=$?
+import glob
+import os
+import re
+import sys
+
+root = sys.argv[1]
+if not os.path.isdir(root):
+    print('  no drivers directory; nothing to do')
+    sys.exit(0)
+
+TOKEN = re.compile(r'\s*-Werror(?:=[A-Za-z0-9_-]+)?')
+files = 0
+removed = 0
+
+for path in sorted(glob.glob(os.path.join(root, '**', 'Makefile'), recursive=True)):
+    with open(path, encoding='utf-8', errors='replace') as fh:
+        lines = fh.readlines()
+
+    out, changed = [], False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith('#') or '-Werror' not in line:
+            out.append(line)
+            continue
+        new, n = TOKEN.subn('', line.rstrip('\n'))
+        if not n:
+            out.append(line)
+            continue
+        removed += n
+        changed = True
+        # `ccflags-y +=` with everything stripped would be a syntax error.
+        if re.match(r'^\s*[A-Za-z0-9_.-]+\s*\+?=\s*$', new):
+            out.append(f'# {line.rstrip()}\n')
+        else:
+            out.append(new + '\n')
+        print(f'  {path}: {stripped} -> {new.strip()}')
+
+    if changed:
+        with open(path, 'w', encoding='utf-8') as fh:
+            fh.writelines(out)
+        files += 1
+
+print(f'  removed {removed} -Werror flag(s) from {files} Makefile(s)')
+PY
+
+	if [ "$rc" -ne 0 ]; then
+		die "vendor -Werror strip failed (exit ${rc})"
+	fi
+	endgroup
+}
+
 # arm64 has no 128-bit vector immediate, so a constant wider than 64 bits has to
 # be materialised through a literal pool -- which is what
 #
@@ -1283,6 +1420,8 @@ if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
 		hooks)        hooks_patch_apply ;;
 		insn_include) arm64_insn_include_fix ;;
 		big_literal)  arm64_big_literal_fix ;;
+		weak_alias)   arm64_weak_alias_fix ;;
+		vendor_werror) vendor_werror_strip ;;
 		cpuidle)      cpuidle_menu_signature_fix ;;
 		mmc_bkops)    mmc_bkops_helper_fix ;;
 		bbg)              bbg_apply ;;
@@ -1295,6 +1434,8 @@ if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
 			# runs before anything that rewrites fs/ or arch/arm64.
 			arm64_insn_include_fix
 			arm64_big_literal_fix
+			arm64_weak_alias_fix
+			vendor_werror_strip
 			cpuidle_menu_signature_fix
 			mmc_bkops_helper_fix
 

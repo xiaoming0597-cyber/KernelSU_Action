@@ -104,6 +104,7 @@ declare -A DEFAULTS=(
 
 	# Runner & Automation
 	[DRY_RUN]="false"
+	[KEEP_GOING]="false"
 	[ENABLE_CCACHE]="true"
 	[ENABLE_TOOLCHAIN_CACHE]="true"
 	[REMOVE_UNUSED_PACKAGES]="true"
